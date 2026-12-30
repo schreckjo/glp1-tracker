@@ -289,7 +289,7 @@
 <div class="wrap">
   <header>
     <h1>GLP-1 Log</h1>
-    <div class="sub">Daily check-ins for symptoms, energy &amp; food noise — weekly check-ins for weight &amp; dosage</div>
+    <div class="sub">Daily check-ins for symptoms, energy &amp; food noise — weekly check-ins for dosage, weigh-ins any time</div>
     <div class="stats" id="statsBar"></div>
   </header>
 
@@ -347,8 +347,8 @@
       <label>Dosage this week (mg)</label>
       <input type="number" inputmode="decimal" step="0.05" min="0" id="w-dose" value="2.5">
 
-      <label>Weight</label>
-      <input type="number" inputmode="decimal" step="0.1" id="w-weight" placeholder="e.g. 182.4">
+      <label>Weight (leave blank if you couldn't weigh)</label>
+      <input type="number" inputmode="decimal" step="0.1" id="w-weight" placeholder="optional — e.g. 182.4">
 
       <label>Injection site</label>
       <select id="w-site">
@@ -372,6 +372,18 @@
 
       <button class="save-btn weekly-btn" id="saveWeeklyBtn">Save weekly check-in</button>
       <div class="msg" id="weeklyMsg"></div>
+    </div>
+
+    <div class="card narrow" style="margin-top:20px;">
+      <h2>Weigh-in <span class="tag daily">any day</span></h2>
+      <div class="sub" style="margin-bottom:12px;">Log a weight whenever you step on the scale — not just on injection day.</div>
+      <label>Date</label>
+      <input type="date" id="wt-date">
+      <label>Weight</label>
+      <input type="number" inputmode="decimal" step="0.1" id="wt-weight" placeholder="e.g. 182.4">
+      <button class="save-btn" id="saveWeightBtn">Save weight</button>
+      <div class="msg" id="weightMsg"></div>
+      <div class="tablewrap" id="weightListWrap" style="margin-top:16px;"></div>
     </div>
   </section>
 
@@ -475,6 +487,7 @@ if (typeof Chart === 'undefined') {
 
 let dailyEntries = [];
 let weeklyEntries = [];
+let weightEntries = [];
 let currentSymptoms = {};
 
 const uiState = {
@@ -520,6 +533,8 @@ const saveDailyEntry    = (entry)   => apiPost_({ action:'saveDaily',  entry: en
 const saveWeeklyEntry   = (entry)   => apiPost_({ action:'saveWeekly', entry: entry });
 const deleteDailyEntry  = (id)      => apiPost_({ action:'deleteDaily',  id: id });
 const deleteWeeklyEntry = (id)      => apiPost_({ action:'deleteWeekly', id: id });
+const saveWeightEntry   = (entry)   => apiPost_({ action:'saveWeight',   entry: entry });
+const deleteWeightEntry = (id)      => apiPost_({ action:'deleteWeight', id: id });
 const bulkSaveDaily     = (entries) => apiPost_({ action:'bulkDaily',  entries: entries, dedupe: true });
 const bulkSaveWeekly    = (entries) => apiPost_({ action:'bulkWeekly', entries: entries, dedupe: true });
 
@@ -587,8 +602,10 @@ async function loadAll(){
     const data = await getAllData();
     dailyEntries  = data.daily  || [];
     weeklyEntries = data.weekly || [];
+    weightEntries = data.weights || [];
     dailyEntries.sort((a,b)=> (parseDateAny(a.date)?.getTime() || 0) - (parseDateAny(b.date)?.getTime() || 0));
     weeklyEntries.sort((a,b)=> (parseDateAny(a.date)?.getTime() || 0) - (parseDateAny(b.date)?.getTime() || 0));
+    weightEntries.sort((a,b)=> (parseDateAny(a.date)?.getTime() || 0) - (parseDateAny(b.date)?.getTime() || 0));
     renderAll();
   }catch(err){
     showBanner_('Could not load data: ' + err.message, true);
@@ -651,6 +668,46 @@ function symptomBurden_(e){
   return SYMPTOMS.reduce((sum, name) => sum + (Number(e.symptoms[name]) || 0), 0);
 }
 
+/* ---------- Unified weights ----------
+   Merge weekly check-in weights with standalone weigh-ins into a single
+   sorted series, deduped by date (weekly wins on a same-date tie). */
+function allWeights_(){
+  const records = [];
+  weeklyEntries.forEach(w => {
+    if(w.weight != null && isFinite(w.weight)){
+      records.push({ date: w.date, weight: Number(w.weight), source: 'weekly' });
+    }
+  });
+  weightEntries.forEach(w => {
+    if(w.weight != null && isFinite(w.weight)){
+      records.push({ date: w.date, weight: Number(w.weight), source: 'weight' });
+    }
+  });
+  records.sort((a,b) =>
+    (parseDateAny(a.date)?.getTime() || 0) - (parseDateAny(b.date)?.getTime() || 0)
+  );
+  const byDate = {};
+  records.forEach(r => {
+    if(!byDate[r.date] || r.source === 'weekly'){
+      byDate[r.date] = r;
+    }
+  });
+  return Object.values(byDate).sort((a,b) =>
+    (parseDateAny(a.date)?.getTime() || 0) - (parseDateAny(b.date)?.getTime() || 0)
+  );
+}
+
+/* Most recent weight on or before a given date. */
+function weightAsOf_(dateIso){
+  const merged = allWeights_();
+  let result = null;
+  for(const w of merged){
+    if(w.date <= dateIso) result = w.weight;
+    else break;
+  }
+  return result;
+}
+
 function cycleDayFor(dateStr){
   if(!weeklyEntries.length) return null;
   const target = parseDateAny(dateStr);
@@ -677,20 +734,20 @@ function renderAll(){
   renderNSVs();
   renderWeeklyTable();
   renderDailyTable();
+  renderWeightList();
   renderDoctorSummary();
 }
 
 function renderStats(){
   const bar = document.getElementById('statsBar');
-  if(weeklyEntries.length === 0 && dailyEntries.length === 0){
+  if(weeklyEntries.length === 0 && dailyEntries.length === 0 && weightEntries.length === 0){
     bar.innerHTML = '<div class="stat"><span class="num">—</span><span class="label">no entries yet</span></div>';
     return;
   }
+  const merged = allWeights_();
   let changeStr = '—';
-  if(weeklyEntries.length >= 1){
-    const first = weeklyEntries[0];
-    const last = weeklyEntries[weeklyEntries.length-1];
-    const change = last.weight - first.weight;
+  if(merged.length >= 2){
+    const change = merged[merged.length-1].weight - merged[0].weight;
     if(isFinite(change)) changeStr = (change > 0 ? '+' : '') + change.toFixed(1);
   }
   const lastDose = weeklyEntries.slice().reverse().find(e=>e.dose != null)?.dose ?? '—';
@@ -751,6 +808,11 @@ function renderWeekOverWeek(){
   const thisStats = windowStats(thisStart, thisEnd);
   const lastStats = windowStats(lastStart, lastEnd);
 
+  /* Weight: prefer the check-in's own weight, else the most recent weigh-in
+     on or before that check-in date. */
+  const thisWeight = latest.weight != null ? latest.weight : weightAsOf_(latest.date);
+  const lastWeight = previous.weight != null ? previous.weight : weightAsOf_(previous.date);
+
   function deltaPill(thisVal, lastVal, opts){
     const o = opts || {};
     const direction = o.direction || 'neutral';
@@ -784,14 +846,14 @@ function renderWeekOverWeek(){
   }
 
   const html = '<table class="wow-table"><thead><tr><th></th><th class="col-num">Last week</th><th class="col-num">This week</th><th class="col-change">Change</th></tr></thead><tbody>' +
-    row('Weight', latest.weight, previous.weight, {format: v => v == null ? '—' : v.toFixed(1), direction: 'down-good', deltaFormat: v => v.toFixed(1)}) +
+    row('Weight', thisWeight, lastWeight, {format: v => v == null ? '—' : v.toFixed(1), direction: 'down-good', deltaFormat: v => v.toFixed(1)}) +
     row('Dose (mg)', latest.dose, previous.dose, {format: v => v == null ? '—' : v.toFixed(2), direction: 'neutral', deltaFormat: v => v.toFixed(2)}) +
     row('Energy', thisStats.energy, lastStats.energy, {direction: 'up-good', sameIsGood: true}) +
     row('Appetite', thisStats.appetite, lastStats.appetite, {direction: 'down-good', sameIsGood: true}) +
     row('Food noise', thisStats.foodNoise, lastStats.foodNoise, {direction: 'down-good', sameIsGood: true}) +
     row('Symptom burden', thisStats.burden, lastStats.burden, {format: v => v == null ? '—' : v.toFixed(0), direction: 'down-good', deltaFormat: v => v.toFixed(0)}) +
     '</tbody></table>' +
-    '<div class="sub" style="margin-top:10px;font-size:12px;">This week = ' + fmtDate(thisStart) + ' – ' + fmtDate(addDaysISO(thisEnd, -1)) + '. Last week = ' + fmtDate(lastStart) + ' – ' + fmtDate(addDaysISO(lastEnd, -1)) + '. A green pill means the change went the way you want.</div>';
+    '<div class="sub" style="margin-top:10px;font-size:12px;">This week = ' + fmtDate(thisStart) + ' – ' + fmtDate(addDaysISO(thisEnd, -1)) + '. Last week = ' + fmtDate(lastStart) + ' – ' + fmtDate(addDaysISO(lastEnd, -1)) + '. Weight uses the check-in weight, or the most recent weigh-in on or before the check-in date. A green pill means the change went the way you want.</div>';
   wrap.innerHTML = html;
 }
 
@@ -805,26 +867,38 @@ function renderFlags(){
   const wrap = document.getElementById('flagsWrap');
   const flags = [];
   const today = todayISO();
+  const merged = allWeights_();
 
-  if(weeklyEntries.length >= 2){
-    const last = weeklyEntries[weeklyEntries.length-1];
-    const prev = weeklyEntries[weeklyEntries.length-2];
-    if(last.weight != null && prev.weight != null && prev.weight > 0){
-      const pct = (prev.weight - last.weight) / prev.weight;
-      if(pct > 0.01){
-        flags.push({ icon:'⚠', type:'warn', text:'You lost <strong>' + (prev.weight - last.weight).toFixed(1) + ' lb</strong> this week — ' + (pct*100).toFixed(1) + '% of body weight. Fast loss can eat into muscle. Keep protein up and consider strength training.' });
+  /* Fast loss — computed as a per-week rate between the two most recent weigh-ins. */
+  if(merged.length >= 2){
+    const last = merged[merged.length-1];
+    const prev = merged[merged.length-2];
+    if(prev.weight > 0 && prev.date !== last.date){
+      const days = Math.round((parseDateAny(last.date) - parseDateAny(prev.date)) / 86400000);
+      if(days >= 5){
+        const pctPerWeek = ((prev.weight - last.weight) / prev.weight) / (days / 7);
+        if(pctPerWeek > 0.01){
+          const dayWord = days === 7 ? 'this week' : 'in ' + days + ' days';
+          flags.push({ icon:'⚠', type:'warn', text:'You lost <strong>' + (prev.weight - last.weight).toFixed(1) + ' lb</strong> ' + dayWord + ' — ' + (pctPerWeek*100).toFixed(1) + '% of body weight per week. Fast loss can eat into muscle. Keep protein up and consider strength training.' });
+        }
       }
     }
   }
 
-  if(weeklyEntries.length >= 4){
-    const recent = weeklyEntries.slice(-4);
-    const change = recent[recent.length-1].weight - recent[0].weight;
-    if(change > -0.5){
-      flags.push({ icon:'·', type:'info', text:'Weight has been essentially flat for 3 weeks. Plateauing is normal — worth a look if it persists past 4 weeks.' });
+  /* Plateau — flat over the last 3 weeks. */
+  if(merged.length >= 3){
+    const lastDate = merged[merged.length - 1].date;
+    const cutoff = addDaysISO(lastDate, -21);
+    const recent = merged.filter(w => w.date >= cutoff);
+    if(recent.length >= 3){
+      const change = recent[recent.length-1].weight - recent[0].weight;
+      if(change > -0.5){
+        flags.push({ icon:'·', type:'info', text:'Weight has been essentially flat for 3 weeks. Plateauing is normal — worth a look if it persists past 4 weeks.' });
+      }
     }
   }
 
+  /* Symptom burden trend — unchanged. */
   const recent14 = avgBurdenInRange(addDaysISO(today, -14), addDaysISO(today, 1));
   const prior14  = avgBurdenInRange(addDaysISO(today, -28), addDaysISO(today, -14));
   if(recent14 != null && prior14 != null && prior14 > 0){
@@ -836,11 +910,19 @@ function renderFlags(){
     }
   }
 
+  /* Muscle-protection trio: loss pace, strength days, protein days. */
   if(weeklyEntries.length >= 2){
-    const latest   = weeklyEntries[weeklyEntries.length-1];
-    const previous = weeklyEntries[weeklyEntries.length-2];
-    const lossPct = (previous.weight != null && latest.weight != null && previous.weight > 0)
-      ? ((previous.weight - latest.weight) / previous.weight) * 100 : null;
+    let lossPct = null;
+    if(merged.length >= 2){
+      const last = merged[merged.length-1];
+      const prev = merged[merged.length-2];
+      if(prev.weight > 0 && prev.date !== last.date){
+        const days = Math.round((parseDateAny(last.date) - parseDateAny(prev.date)) / 86400000);
+        if(days >= 5){
+          lossPct = ((prev.weight - last.weight) / prev.weight) * 100 / (days / 7);
+        }
+      }
+    }
 
     const twoWeeks = dailyEntries.filter(d => d.date >= addDaysISO(today, -14) && d.date <= today);
 
@@ -1112,26 +1194,30 @@ function renderPeriodComparison(){
     return list.reduce((sum, d) => sum + symptomBurden_(d), 0) / list.length;
   }
   function avgWeightDeltaForPeriodDays(){
-    /* For each period day, find the weight change into the following weekly weigh-in. */
+    /* For each period day, find the weight change into the next weigh-in. */
+    const merged = allWeights_();
     const deltas = [];
     periodDays.forEach(pd => {
-      const nextW = weeklyEntries.find(w => w.date >= pd.date);
-      const priorW = weeklyEntries.slice().reverse().find(w => w.date <= pd.date);
-      if(nextW && priorW && nextW !== priorW && priorW.weight > 0 && nextW.weight != null){
-        const weeksBetween = Math.max(1, Math.round((parseDateAny(nextW.date) - parseDateAny(priorW.date)) / (7*86400000)));
-        deltas.push((nextW.weight - priorW.weight) / weeksBetween);
+      const nextW = merged.find(w => w.date >= pd.date);
+      const priorW = merged.slice().reverse().find(w => w.date <= pd.date);
+      if(nextW && priorW && nextW.date !== priorW.date && priorW.weight > 0){
+        const daysBetween = Math.round((parseDateAny(nextW.date) - parseDateAny(priorW.date)) / 86400000);
+        if(daysBetween >= 1){
+          const weeks = Math.max(1, daysBetween / 7);
+          deltas.push((nextW.weight - priorW.weight) / weeks);
+        }
       }
     });
     return avg(deltas);
   }
   function avgWeightDeltaOverall(){
+    const merged = allWeights_();
     const deltas = [];
-    for(let i = 1; i < weeklyEntries.length; i++){
-      const a = weeklyEntries[i-1].weight, b = weeklyEntries[i].weight;
-      if(a != null && b != null && isFinite(a) && isFinite(b)){
-        const weeks = Math.max(1, Math.round((parseDateAny(weeklyEntries[i].date) - parseDateAny(weeklyEntries[i-1].date)) / (7*86400000)));
-        deltas.push((b - a) / weeks);
-      }
+    for(let i = 1; i < merged.length; i++){
+      const daysBetween = Math.round((parseDateAny(merged[i].date) - parseDateAny(merged[i-1].date)) / 86400000);
+      if(daysBetween < 1) continue;
+      const weeks = Math.max(1, daysBetween / 7);
+      deltas.push((merged[i].weight - merged[i-1].weight) / weeks);
     }
     return avg(deltas);
   }
@@ -1176,7 +1262,7 @@ function renderPeriodComparison(){
     note;
 }
 
-/* ---------- Weight chart (with period shading) ---------- */
+/* ---------- Weight chart (linear x-axis, unified weigh-ins) ---------- */
 let weightChartInstance = null;
 function renderWeightChart(){
   const canvas = document.getElementById('weightChart');
@@ -1187,86 +1273,135 @@ function renderWeightChart(){
   capEl.textContent = '';
   capEl.className = 'chart-caption';
 
-  if(weeklyEntries.length === 0){
+  const merged = allWeights_();
+
+  if(merged.length === 0){
     canvas.style.display = 'none';
     const div = document.createElement('div');
     div.className = 'empty';
-    div.textContent = 'Log your first weekly check-in to see the trend.';
+    div.textContent = 'Log a weight (weekly check-in or weigh-in) to see the trend.';
     canvas.parentElement.appendChild(div);
     return;
   }
   canvas.style.display = 'block';
-  const labels = weeklyEntries.map(e=>fmtDate(e.date));
-  const weights = weeklyEntries.map(e=>e.weight);
 
-  const rolling = weights.map((_, i) => {
-    const slice = weights.slice(Math.max(0, i - 3), i + 1).filter(v => v != null && isFinite(v));
+  /* Reference date = earliest weigh-in. x-values are day offsets so
+     irregular weigh-in dates are spaced correctly. */
+  const refDate = parseDateAny(merged[0].date);
+  const refTime = refDate.getTime();
+  const DAY = 86400000;
+  const toDay = (dateStr) => {
+    const dt = parseDateAny(dateStr);
+    if(!dt) return 0;
+    return Math.round((dt.getTime() - refTime) / DAY);
+  };
+  const fromDay = (day) => new Date(refTime + day * DAY);
+
+  const weightData = merged.map(w => ({ x: toDay(w.date), y: w.weight }));
+
+  /* 4-week rolling average, time-based so irregular weigh-ins are handled. */
+  const rollingData = merged.map((w, i) => {
+    const cutoffDay = toDay(w.date) - 28;
+    const slice = merged.slice(0, i + 1).filter(p => toDay(p.date) >= cutoffDay);
     if(slice.length < 2) return null;
-    return slice.reduce((a,b)=>a+b,0) / slice.length;
-  });
+    const avg = slice.reduce((s, p) => s + p.weight, 0) / slice.length;
+    return { x: toDay(w.date), y: avg };
+  }).filter(p => p != null);
 
+  /* Rapid-loss flag: >1% per week between consecutive weigh-ins.
+     Require at least 5 days between weigh-ins so daily noise isn't flagged. */
   const fastLossIdx = new Set();
-  for(let i = 1; i < weights.length; i++){
-    const prev = weights[i-1], curr = weights[i];
-    if(prev != null && curr != null && prev > 0 && (prev - curr) / prev > 0.01) fastLossIdx.add(i);
+  for(let i = 1; i < merged.length; i++){
+    const days = toDay(merged[i].date) - toDay(merged[i-1].date);
+    if(days < 5) continue;
+    const pctPerWeek = ((merged[i-1].weight - merged[i].weight) / merged[i-1].weight) / (days / 7);
+    if(pctPerWeek > 0.01) fastLossIdx.add(i);
   }
+
+  const pointColors = merged.map((_, i) => fastLossIdx.has(i) ? '#B5675A' : '#6B8F71');
+  const pointRadii  = merged.map((_, i) => fastLossIdx.has(i) ? 5 : 3);
+
+  /* Dose series — weekly check-ins only. */
+  const doseData = weeklyEntries
+    .filter(w => w.dose != null)
+    .map(w => ({ x: toDay(w.date), y: w.dose }));
+
+  /* Dose change markers. */
   const doseChanges = [];
   for(let i = 1; i < weeklyEntries.length; i++){
     const a = weeklyEntries[i-1].dose, b = weeklyEntries[i].dose;
-    if(a != null && b != null && a !== b) doseChanges.push({ index: i });
+    if(a != null && b != null && a !== b) doseChanges.push({ day: toDay(weeklyEntries[i].date) });
   }
-  const pointColors = weights.map((_, i) => fastLossIdx.has(i) ? '#B5675A' : '#6B8F71');
-  const pointRadii  = weights.map((_, i) => fastLossIdx.has(i) ? 5 : 3);
 
-  /* Pre-compute period-day x positions in week units */
-  const periodDays = dailyEntries.filter(d => d.period);
-  const weeklyTimes = weeklyEntries.map(w => (parseDateAny(w.date)?.getTime() || 0));
-  const firstWeekTime = weeklyTimes[0];
-  const weekMs = 7 * 86400000;
+  /* Period days — daily entries only. */
+  const periodDays = dailyEntries.filter(d => d.period && parseDateAny(d.date)).map(d => ({ day: toDay(d.date) }));
 
   weightChartInstance = new Chart(ctx, {
+    type: 'line',
     data: {
-      labels: labels,
       datasets: [
-        { type:'line', label:'Weight', data: weights, borderColor:'#6B8F71', backgroundColor:'#6B8F71', yAxisID:'y', tension:0.25, pointRadius: pointRadii, pointBackgroundColor: pointColors, pointBorderColor: pointColors, borderWidth:2 },
-        { type:'line', label:'4-week average', data: rolling, borderColor:'#6B8F71', backgroundColor:'transparent', yAxisID:'y', tension:0.3, pointRadius:0, borderWidth:1.5, borderDash:[5,3], spanGaps:true },
-        { type:'line', label:'Dosage (mg)', data: weeklyEntries.map(e=>e.dose), borderColor:'#C79A46', backgroundColor:'#C79A46', yAxisID:'y1', stepped:true, pointRadius:3, borderWidth:2, borderDash:[4,3] }
+        { label:'Weight', data: weightData, borderColor:'#6B8F71', backgroundColor:'#6B8F71', yAxisID:'y', tension:0.25, pointRadius: pointRadii, pointBackgroundColor: pointColors, pointBorderColor: pointColors, borderWidth:2 },
+        { label:'4-week average', data: rollingData, borderColor:'#6B8F71', backgroundColor:'transparent', yAxisID:'y', tension:0.3, pointRadius:0, borderWidth:1.5, borderDash:[5,3] },
+        { label:'Dosage (mg)', data: doseData, borderColor:'#C79A46', backgroundColor:'#C79A46', yAxisID:'y1', stepped:true, pointRadius:3, borderWidth:2, borderDash:[4,3] }
       ]
     },
     options: {
       responsive:true,
       maintainAspectRatio:true,
-      interaction:{mode:'index', intersect:false},
+      parsing:false,
+      interaction:{mode:'nearest', intersect:false},
       plugins:{
         legend:{position:'bottom', labels:{font:{family:'IBM Plex Sans', size:11}, boxWidth:12}},
-        tooltip:{ callbacks:{ afterBody: (items) => { const i = items[0].dataIndex; const out = []; if(fastLossIdx.has(i)) out.push('⚠ >1% loss this week'); return out; } } }
+        tooltip:{
+          callbacks:{
+            title: (items) => {
+              if(!items.length) return '';
+              return fmtDate(fromDay(items[0].raw.x));
+            },
+            afterBody: (items) => {
+              if(!items.length) return [];
+              const item = items[0];
+              if(item.dataset.label !== 'Weight') return [];
+              if(fastLossIdx.has(item.dataIndex)) return ['⚠ >1% loss per week'];
+              return [];
+            }
+          }
+        }
       },
       scales:{
         y:{ position:'left', title:{display:true, text:'Weight', font:{family:'IBM Plex Sans', size:11}}, grid:{color:'#EEE8D8'} },
         y1:{ position:'right', title:{display:true, text:'mg', font:{family:'IBM Plex Sans', size:11}}, grid:{display:false} },
-        x:{ grid:{color:'#EEE8D8'}, ticks:{autoSkip:true, maxTicksLimit:7, maxRotation:0} }
+        x:{
+          type:'linear',
+          grid:{color:'#EEE8D8'},
+          ticks:{
+            autoSkip:true,
+            maxTicksLimit:7,
+            maxRotation:0,
+            callback: (value) => fmtDate(fromDay(value))
+          }
+        }
       }
     },
     plugins: [
       {
         id: 'periodShading',
         beforeDatasetsDraw(chart){
-          if(periodDays.length === 0 || !firstWeekTime) return;
+          if(periodDays.length === 0) return;
           const area = chart.chartArea;
           const xScale = chart.scales.x;
           if(!area || !xScale) return;
+          const px0 = xScale.getPixelForValue(0);
+          const px1 = xScale.getPixelForValue(1);
+          const pxPerDay = Math.abs(px1 - px0);
+          if(!isFinite(pxPerDay) || pxPerDay <= 0) return;
+          const halfBand = Math.max(3, pxPerDay * 0.5);
           const c = chart.ctx;
           c.save();
           c.fillStyle = 'rgba(181, 103, 90, 0.15)';
-          const pixelsPerWeek = weeklyEntries.length > 1
-            ? (xScale.getPixelForValue(weeklyEntries.length - 1) - xScale.getPixelForValue(0)) / (weeklyEntries.length - 1)
-            : 60;
           periodDays.forEach(pd => {
-            const t = parseDateAny(pd.date)?.getTime();
-            if(!t) return;
-            const weeksFromStart = (t - firstWeekTime) / weekMs;
-            const xCenter = xScale.getPixelForValue(weeksFromStart);
-            const halfBand = Math.max(3, pixelsPerWeek * 0.42);
+            const xCenter = xScale.getPixelForValue(pd.day);
+            if(!isFinite(xCenter)) return;
             if(xCenter < area.left - halfBand || xCenter > area.right + halfBand) return;
             c.fillRect(xCenter - halfBand, area.top, halfBand * 2, area.height);
           });
@@ -1276,6 +1411,7 @@ function renderWeightChart(){
       {
         id: 'doseMarkers',
         afterDatasetsDraw(chart){
+          if(doseChanges.length === 0) return;
           const ctx2 = chart.ctx;
           const area = chart.chartArea;
           const xScale = chart.scales.x;
@@ -1285,8 +1421,8 @@ function renderWeightChart(){
           ctx2.setLineDash([4, 3]);
           ctx2.lineWidth = 1;
           doseChanges.forEach(dc => {
-            const xPos = xScale.getPixelForValue(dc.index);
-            if(xPos < area.left || xPos > area.right) return;
+            const xPos = xScale.getPixelForValue(dc.day);
+            if(!isFinite(xPos) || xPos < area.left || xPos > area.right) return;
             ctx2.beginPath();
             ctx2.moveTo(xPos, area.top);
             ctx2.lineTo(xPos, area.bottom);
@@ -1300,9 +1436,9 @@ function renderWeightChart(){
 
   if(fastLossIdx.size > 0){
     capEl.className = 'chart-caption warn';
-    capEl.textContent = '⚠ ' + fastLossIdx.size + ' week' + (fastLossIdx.size === 1 ? '' : 's') + ' exceeded 1% weight loss.';
-  } else if(weeklyEntries.length >= 2){
-    capEl.textContent = 'No weeks flagged for rapid loss.';
+    capEl.textContent = '⚠ ' + fastLossIdx.size + ' weigh-in' + (fastLossIdx.size === 1 ? '' : 's') + ' indicated more than 1% loss per week.';
+  } else if(merged.length >= 2){
+    capEl.textContent = 'No weigh-ins flagged for rapid loss.';
   }
 }
 
@@ -1376,26 +1512,36 @@ function buildDoctorSummary(){
     }
   }
 
-  const firstW = monthWeekly[0];
-  if(firstW && lastW && firstW !== lastW && firstW.weight > 0){
-    const change = lastW.weight - firstW.weight;
-    const weeksElapsed = Math.max(1, Math.round((parseDateAny(lastW.date) - parseDateAny(firstW.date)) / (7*86400000)));
-    const pctPerWeek = Math.abs((change / firstW.weight) * 100 / weeksElapsed);
-    const dirWord = change < 0 ? 'loss' : 'gain';
+  /* Weight — use the unified weigh-in series so standalone weigh-ins count. */
+  const allMerged = allWeights_();
+  const monthMerged = allMerged.filter(w => w.date >= startISO && w.date <= today);
+  const latestWeight = allMerged.length > 0 ? allMerged[allMerged.length - 1] : null;
 
-    let weightSentence = 'Weight ' + dirWord + ' this month: ' + Math.abs(change).toFixed(1) + ' lb (average ' + pctPerWeek.toFixed(1) + '% per week).';
+  if(monthMerged.length >= 2){
+    const firstMonth = monthMerged[0];
+    const lastMonth  = monthMerged[monthMerged.length - 1];
+    if(firstMonth.weight > 0 && firstMonth.date !== lastMonth.date){
+      const change = lastMonth.weight - firstMonth.weight;
+      const weeksElapsed = Math.max(1, Math.round((parseDateAny(lastMonth.date) - parseDateAny(firstMonth.date)) / (7*86400000)));
+      const pctPerWeek = Math.abs((change / firstMonth.weight) * 100 / weeksElapsed);
+      const dirWord = change < 0 ? 'loss' : 'gain';
 
-    const startW = weeklyEntries[0];
-    if(startW && startW !== lastW && startW.weight > 0){
-      const totalChange = lastW.weight - startW.weight;
-      const totalWeeks = Math.max(1, Math.round((parseDateAny(lastW.date) - parseDateAny(startW.date)) / (7*86400000)));
-      const totalPct = Math.abs((totalChange / startW.weight) * 100 / totalWeeks);
-      weightSentence += ' Total since starting: ' + Math.abs(totalChange).toFixed(1) + ' lb over ' + totalWeeks + ' week' + (totalWeeks === 1 ? '' : 's') + ' (average ' + totalPct.toFixed(1) + '% per week).';
+      let weightSentence = 'Weight ' + dirWord + ' this month: ' + Math.abs(change).toFixed(1) + ' lb (average ' + pctPerWeek.toFixed(1) + '% per week).';
+
+      const startW = allMerged[0];
+      if(startW && startW.date !== lastMonth.date && startW.weight > 0){
+        const totalChange = lastMonth.weight - startW.weight;
+        const totalWeeks = Math.max(1, Math.round((parseDateAny(lastMonth.date) - parseDateAny(startW.date)) / (7*86400000)));
+        const totalPct = Math.abs((totalChange / startW.weight) * 100 / totalWeeks);
+        weightSentence += ' Total since starting: ' + Math.abs(totalChange).toFixed(1) + ' lb over ' + totalWeeks + ' week' + (totalWeeks === 1 ? '' : 's') + ' (average ' + totalPct.toFixed(1) + '% per week).';
+      }
+      weightSentence += ' Currently ' + lastMonth.weight.toFixed(1) + ' lb.';
+      lines.push(weightSentence);
+    } else if(latestWeight){
+      lines.push('Current weight is ' + latestWeight.weight.toFixed(1) + ' lb.');
     }
-    weightSentence += ' Currently ' + lastW.weight.toFixed(1) + ' lb.';
-    lines.push(weightSentence);
-  } else if(lastW){
-    lines.push('Current weight is ' + lastW.weight.toFixed(1) + ' lb.');
+  } else if(latestWeight){
+    lines.push('Current weight is ' + latestWeight.weight.toFixed(1) + ' lb.');
   }
 
   const thisApp  = avg(monthDaily.map(d => d.appetite).filter(v => v != null));
@@ -1433,6 +1579,34 @@ function renderDoctorSummary(){
   const el = document.getElementById('doctorSummaryText');
   if(!el) return;
   el.textContent = buildDoctorSummary();
+}
+
+function renderWeightList(){
+  const wrap = document.getElementById('weightListWrap');
+  if(!wrap) return;
+  if(weightEntries.length === 0){
+    wrap.innerHTML = '<div class="empty" style="padding:10px 0;font-size:12px;">No weigh-ins logged yet.</div>';
+    return;
+  }
+  const reversed = weightEntries.slice().reverse().slice(0, 5);
+  const rows = reversed.map(w =>
+    '<tr><td>' + fmtDate(w.date) + '</td><td class="num">' + w.weight.toFixed(1) + ' lb</td><td><span class="del" data-id="' + w.id + '">remove</span></td></tr>'
+  ).join('');
+  wrap.innerHTML = '<table><tr><th>Date</th><th>Weight</th><th></th></tr>' + rows + '</table>';
+  wrap.querySelectorAll('.del').forEach(el => {
+    el.onclick = async () => {
+      const id = el.dataset.id;
+      el.textContent = '…';
+      try{
+        await deleteWeightEntry(id);
+        weightEntries = weightEntries.filter(e => e.id !== id);
+        renderAll();
+      }catch(err){
+        alert('Could not delete: ' + err.message);
+        el.textContent = 'remove';
+      }
+    };
+  });
 }
 
 function renderWeeklyTable(){
@@ -1587,15 +1761,21 @@ document.getElementById('saveDailyBtn').onclick = async ()=>{
 document.getElementById('saveWeeklyBtn').onclick = async ()=>{
   const date = document.getElementById('w-date').value;
   const dose = parseFloat(document.getElementById('w-dose').value);
-  const weight = parseFloat(document.getElementById('w-weight').value);
+  const weightRaw = document.getElementById('w-weight').value;
+  const weight = weightRaw === '' ? null : parseFloat(weightRaw);
   const site = document.getElementById('w-site').value;
   const observations = document.getElementById('w-observations').value.trim();
   const newPen = document.getElementById('w-newpen').checked;
   const msg = document.getElementById('weeklyMsg');
   const btn = document.getElementById('saveWeeklyBtn');
 
-  if(!date || isNaN(weight)){
-    msg.textContent = 'Date and weight are required.';
+  if(!date){
+    msg.textContent = 'Date is required.';
+    msg.className = 'msg err';
+    return;
+  }
+  if(weightRaw !== '' && isNaN(weight)){
+    msg.textContent = 'Weight is not a number — leave blank to skip.';
     msg.className = 'msg err';
     return;
   }
@@ -1623,6 +1803,42 @@ document.getElementById('saveWeeklyBtn').onclick = async ()=>{
     document.getElementById('w-site').value = '';
     document.getElementById('w-observations').value = '';
     document.getElementById('w-newpen').checked = false;
+  }catch(e){
+    msg.textContent = 'Could not save: ' + e.message;
+    msg.className = 'msg err';
+  }finally{
+    btn.disabled = false;
+  }
+};
+
+document.getElementById('saveWeightBtn').onclick = async ()=>{
+  const date = document.getElementById('wt-date').value;
+  const weight = parseFloat(document.getElementById('wt-weight').value);
+  const msg = document.getElementById('weightMsg');
+  const btn = document.getElementById('saveWeightBtn');
+
+  if(!date || isNaN(weight)){
+    msg.textContent = 'Date and weight are required.';
+    msg.className = 'msg err';
+    return;
+  }
+  const entry = {
+    id: 'x' + Date.now().toString(),
+    date: date,
+    weight: weight
+  };
+  btn.disabled = true;
+  msg.textContent = 'Saving…';
+  msg.className = 'msg';
+  try{
+    await saveWeightEntry(entry);
+    weightEntries.push(entry);
+    weightEntries.sort((a,b)=> (parseDateAny(a.date)?.getTime() || 0) - (parseDateAny(b.date)?.getTime() || 0));
+    renderAll();
+    msg.textContent = 'Saved.';
+    msg.className = 'msg ok';
+    document.getElementById('wt-weight').value = '';
+    document.getElementById('wt-date').value = todayISO();
   }catch(e){
     msg.textContent = 'Could not save: ' + e.message;
     msg.className = 'msg err';
@@ -1737,19 +1953,22 @@ document.getElementById('importWeeklyFile').addEventListener('change', async (ev
     const rows = parseCSV(text);
     const entries = [];
     rows.forEach(row=>{
-      if(!row.date || row.weight === undefined || row.weight === '') return;
+      if(!row.date) return;
+      const weightRaw = row.weight === undefined ? '' : String(row.weight).trim();
+      const weight = weightRaw === '' ? null : parseFloat(weightRaw);
+      if(weightRaw !== '' && isNaN(weight)) return;
       entries.push({
         id: 'w' + Date.now().toString() + Math.random().toString(36).slice(2,7),
         date: row.date,
         dose: toNumOrNull(row.dose),
-        weight: parseFloat(row.weight),
+        weight: weight,
         site: row.site || null,
         observations: row.observations || null,
         newPen: toYesBool(row.newpen || row['new pen'] || '')
       });
     });
     if(entries.length === 0){
-      msg.textContent = 'No usable rows found — check that your CSV has "date" and "weight" columns.';
+      msg.textContent = 'No usable rows found — check that your CSV has a "date" column.';
       msg.className = 'msg err';
       ev.target.value = '';
       return;
@@ -1767,6 +1986,7 @@ document.getElementById('importWeeklyFile').addEventListener('change', async (ev
 
 document.getElementById('d-date').value = todayISO();
 document.getElementById('w-date').value = todayISO();
+document.getElementById('wt-date').value = todayISO();
 
 try {
   const lastTab = localStorage.getItem('glp1_last_tab');
